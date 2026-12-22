@@ -1,4 +1,4 @@
-﻿import asyncio
+import asyncio
 import time
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
@@ -79,3 +79,9 @@ app.include_router(payments.router)
 app.include_router(riders.router)
 app.include_router(tracking.router)
 app.include_router(support.router)
+
+from fastapi.responses import RedirectResponse
+
+@app.get("/", include_in_schema=False)
+async def root():
+    return RedirectResponse(url="/docs")
