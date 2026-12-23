@@ -28,10 +28,10 @@ Open Swagger docs at http://localhost:8000/docs
 
 ## Test Logins / Auth Setup
 Use `POST /api/eval/actors` (with `ENABLE_EVAL_HOOKS=true`) to create test actors and obtain valid JWTs for each role:
-- **Customer:** `role: "customer"` ? place orders, track live SSE stream, query `/api/support/ask`
-- **Restaurant:** `role: "restaurant"` ? accept orders and mark orders `READY`
-- **Rider:** `role: "rider"` ? send GPS pings, accept/reject dispatch offers, mark `PICKED_UP` / `DELIVERED`
-- **Admin:** `role: "admin"` ? inspect system state and ops delay classifications
+- **Customer:** `role: "customer"` - place orders, track live SSE stream, query `/api/support/ask`
+- **Restaurant:** `role: "restaurant"` - accept orders and mark orders `READY`
+- **Rider:** `role: "rider"` - send GPS pings, accept/reject dispatch offers, mark `PICKED_UP` / `DELIVERED`
+- **Admin:** `role: "admin"` - inspect system state and ops delay classifications
 
 Pass the returned JWT in the `Authorization: Bearer <token>` header (or click **Authorize** in Swagger UI).
 
