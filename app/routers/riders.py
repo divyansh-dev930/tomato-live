@@ -1,166 +1,144 @@
-﻿import math
 import time
-import json
-from datetime import datetime, timezone
+import uuid
+
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
-from app.database import get_db, redis_client
-from app.models import Actor, Order, DispatchOffer
+from sqlalchemy import select, update
+
 from app.auth import require_roles
+from app.common import Point, compatible, eta, publish
+from app.database import get_db, redis_client
 from app.errors import AppError
+from app.models import Actor, DispatchJob, DispatchOffer, Order, utcnow
+from app.services.dispatch_worker import schedule
 
 router = APIRouter(prefix="/api/riders", tags=["Riders & Dispatch"])
 
-def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
-    R = 6371.0
-    dlat = math.radians(lat2 - lat1)
-    dlng = math.radians(lng2 - lng1)
-    a = math.sin(dlat / 2) ** 2 + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(dlng / 2) ** 2
-    return 2 * R * math.asin(math.sqrt(a))
 
-def calculate_eta_minutes(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
-    road_km = haversine_km(lat1, lng1, lat2, lng2) * 1.35
-    return round(max(1.0, (road_km / 25.0) * 60.0), 1)
+def owner(rider_id: str, actor=Depends(require_roles("rider"))):
+    if actor["role"] != "admin" and actor["id"] != rider_id:
+        raise AppError(403, "FORBIDDEN", "Wrong rider")
+    return actor
 
-class LocationPing(BaseModel):
-    lat: float
-    lng: float
+
+def active(rid):
+    return select(Order).where(
+        Order.rider_id == rid, Order.status.in_(["READY", "PICKED_UP"])
+    )
+
 
 @router.post("/{rider_id}/location")
 async def update_rider_location(
-    rider_id: str,
-    ping: LocationPing,
-    actor: dict = Depends(require_roles("rider")),
-    db: AsyncSession = Depends(get_db),
+    rider_id: str, ping: Point, actor=Depends(owner), db=Depends(get_db)
 ):
-    if actor["role"] == "rider" and actor["id"] != rider_id:
-        raise AppError(403, "FORBIDDEN", "Cannot update another rider's location")
-
     now = time.time()
-    # High-frequency write goes ONLY to Redis (never hammering Postgres per 5s ping)
+    data = dict(lat=ping.lat, lng=ping.lng, updated_at=now)
     pipe = redis_client.pipeline()
     pipe.geoadd("riders:geo", (ping.lng, ping.lat, rider_id))
-    pipe.zadd("riders:heartbeat", {rider_id: now})
-    pipe.hset(f"rider:meta:{rider_id}", mapping={"lat": ping.lat, "lng": ping.lng, "updated_at": now})
+    pipe.zadd("riders:heartbeat", {rider_id: now}, gt=True)
+    pipe.hset("rider:meta:" + rider_id, mapping=data)
+    pipe.expire("rider:meta:" + rider_id, 60)
     await pipe.execute()
+    orders = (await db.scalars(active(rider_id))).all()
+    for o in orders:
+        peer = next(
+            (
+                x
+                for x in orders
+                if o.batch_id and x.batch_id == o.batch_id and x.id != o.id
+            ),
+            None,
+        )
+        await publish(
+            o.id,
+            type="location_update",
+            status=o.status,
+            rider_id=rider_id,
+            lat=ping.lat,
+            lng=ping.lng,
+            eta_minutes=eta((ping.lat, ping.lng), o, peer),
+            timestamp=now,
+        )
+    return dict(status="ok", rider_id=rider_id, **data)
 
-    # Publish live location + updated ETA to all active orders for this rider
-    res = await db.execute(
-        select(Order).where(Order.rider_id == rider_id, Order.status.in_(["READY", "PICKED_UP"]))
-    )
-    active_orders = res.scalars().all()
-    for order in active_orders:
-        target_lat = order.pickup_lat if order.status == "READY" else order.drop_lat
-        target_lng = order.pickup_lng if order.status == "READY" else order.drop_lng
-        eta_min = calculate_eta_minutes(ping.lat, ping.lng, target_lat, target_lng)
-        await redis_client.publish(f"order:track:{order.id}", json.dumps({
-            "type": "location_update",
-            "order_id": order.id,
-            "rider_id": rider_id,
-            "status": order.status,
-            "lat": ping.lat,
-            "lng": ping.lng,
-            "eta_minutes": eta_min,
-            "timestamp": now,
-        }))
-
-    return {"status": "ok", "rider_id": rider_id, "lat": ping.lat, "lng": ping.lng, "updated_at": now}
 
 @router.get("/{rider_id}/offers")
-async def get_rider_offers(
-    rider_id: str,
-    actor: dict = Depends(require_roles("rider")),
-    db: AsyncSession = Depends(get_db),
-):
-    now = datetime.now(timezone.utc)
-    res = await db.execute(
+async def get_rider_offers(rider_id: str, actor=Depends(owner), db=Depends(get_db)):
+    offers = await db.scalars(
         select(DispatchOffer).where(
             DispatchOffer.rider_id == rider_id,
             DispatchOffer.status == "PENDING",
-            DispatchOffer.expires_at > now,
+            DispatchOffer.expires_at > utcnow(),
         )
     )
-    offers = res.scalars().all()
-    return {"offers": [{"offer_id": o.id, "order_id": o.order_id} for o in offers]}
+    return {"offers": [dict(offer_id=f.id, order_id=f.order_id) for f in offers]}
+
 
 @router.post("/{rider_id}/offers/{offer_id}/accept")
 async def accept_dispatch_offer(
-    rider_id: str,
-    offer_id: str,
-    actor: dict = Depends(require_roles("rider")),
-    db: AsyncSession = Depends(get_db),
+    rider_id: str, offer_id: str, actor=Depends(owner), db=Depends(get_db)
 ):
-    if actor["role"] == "rider" and actor["id"] != rider_id:
-        raise AppError(403, "FORBIDDEN", "Cannot accept offer for another rider")
-
-    now = datetime.now(timezone.utc)
-
-    # Lock offer row first
-    offer_res = await db.execute(select(DispatchOffer).where(DispatchOffer.id == offer_id).with_for_update())
-    offer = offer_res.scalar_one_or_none()
-    if not offer or offer.rider_id != rider_id:
-        raise AppError(404, "OFFER_NOT_FOUND", "Dispatch offer not found")
-
-    if offer.status != "PENDING":
-        raise AppError(409, "OFFER_NOT_PENDING", f"Offer is already {offer.status}")
-
-    if offer.expires_at <= now:
-        offer.status = "EXPIRED"
-        await db.commit()
-        raise AppError(410, "OFFER_EXPIRED", "Offer timed out after 30 seconds")
-
-    # Lock Order and Rider rows atomically to prevent double assignment & capacity overflow
-    order_res = await db.execute(select(Order).where(Order.id == offer.order_id).with_for_update())
-    order = order_res.scalar_one_or_none()
-    if not order:
-        raise AppError(404, "ORDER_NOT_FOUND", "Order not found")
-
-    if order.rider_id is not None:
-        offer.status = "EXPIRED"
-        await db.commit()
-        raise AppError(409, "ORDER_ALREADY_ASSIGNED", "Order already assigned to another rider")
-
-    rider_res = await db.execute(select(Actor).where(Actor.id == rider_id).with_for_update())
-    rider = rider_res.scalar_one_or_none()
-    if not rider or rider.active_orders >= rider.capacity:
-        raise AppError(409, "RIDER_AT_CAPACITY", "Rider has reached maximum order capacity")
-
-    # Bonus: 2-order route batching check
-    existing_res = await db.execute(
-        select(Order).where(Order.rider_id == rider_id, Order.status.in_(["READY", "PICKED_UP"]))
-    )
-    existing_orders = existing_res.scalars().all()
-    if existing_orders:
-        batch_id = existing_orders[0].batch_id or f"batch-{existing_orders[0].id[:8]}"
-        existing_orders[0].batch_id = batch_id
-        order.batch_id = batch_id
-
-    # Commit atomic assignment
-    offer.status = "ACCEPTED"
-    order.rider_id = rider_id
-    rider.active_orders += 1
-
-    # Expire any other pending offers for this order
-    other_res = await db.execute(
-        select(DispatchOffer).where(
-            DispatchOffer.order_id == order.id,
-            DispatchOffer.id != offer.id,
-            DispatchOffer.status == "PENDING",
+    oid = await db.scalar(
+        select(DispatchOffer.order_id).where(
+            DispatchOffer.id == offer_id, DispatchOffer.rider_id == rider_id
         )
     )
-    for other in other_res.scalars().all():
-        other.status = "EXPIRED"
-
+    if not oid:
+        raise AppError(404, "OFFER_NOT_FOUND", "Unknown offer")
+    # Serialize all changes on the order first, including sibling offers.
+    o = await db.get(Order, oid, with_for_update=True)
+    f = await db.get(DispatchOffer, offer_id, with_for_update=True)
+    if not o or o.status != "READY" or o.rider_id or o.payment_status != "PAID":
+        raise AppError(409, "UNAVAILABLE", "Order unavailable")
+    if f.status != "PENDING":
+        raise AppError(
+            410 if f.status == "EXPIRED" else 409, "OFFER_NOT_PENDING", "Inactive offer"
+        )
+    rider = await db.get(Actor, rider_id, with_for_update=True)
+    if f.expires_at <= utcnow():
+        f.status = "EXPIRED"
+        await schedule(db, oid)
+        await db.commit()
+        raise AppError(410, "OFFER_EXPIRED", "Offer expired")
+    if not rider or rider.active_orders >= rider.capacity:
+        raise AppError(409, "RIDER_AT_CAPACITY", "Capacity reached")
+    hb = await redis_client.zscore("riders:heartbeat", rider_id)
+    if not hb or hb <= time.time() - 60:
+        raise AppError(409, "OFFLINE", "Refresh location")
+    # Skip a busy peer instead of waiting on another transaction holding its order lock.
+    peers = (await db.scalars(active(rider_id).with_for_update(skip_locked=True))).all()
+    if len(peers) == 1 and not peers[0].batch_id:
+        a, b = sorted([peers[0], o], key=lambda x: (x.created_at, x.id))
+        if compatible(a, b):
+            a.batch_id = b.batch_id = str(uuid.uuid4())
+    if f.expires_at <= utcnow():
+        raise AppError(410, "OFFER_EXPIRED", "Offer expired")
+    f.status = "ACCEPTED"
+    o.rider_id = rider_id
+    rider.active_orders += 1
+    await db.execute(
+        update(DispatchOffer)
+        .where(
+            DispatchOffer.order_id == oid,
+            DispatchOffer.id != offer_id,
+            DispatchOffer.status == "PENDING",
+        )
+        .values(status="EXPIRED")
+    )
+    job = await db.get(DispatchJob, oid)
+    if job:
+        await db.delete(job)
     await db.commit()
-
-    await redis_client.publish(f"order:track:{order.id}", json.dumps({
-        "type": "rider_assigned",
-        "order_id": order.id,
-        "rider_id": rider_id,
-        "status": order.status,
-        "batch_id": order.batch_id,
-    }))
-
-    return {"accepted": True, "offer_id": offer.id, "order_id": order.id, "rider_id": rider_id, "batch_id": order.batch_id}
+    await publish(
+        oid,
+        type="rider_assigned",
+        rider_id=rider_id,
+        status=o.status,
+        batch_id=o.batch_id,
+    )
+    return dict(
+        accepted=True,
+        offer_id=offer_id,
+        order_id=oid,
+        rider_id=rider_id,
+        batch_id=o.batch_id,
+    )

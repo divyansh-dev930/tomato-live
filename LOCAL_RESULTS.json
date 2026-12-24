@@ -1,0 +1,64 @@
+{
+  "environment": "Isolated Linux, Python 3.12, PostgreSQL 16.2, Redis 6.2.14. Synthetic orders with accelerated delivery, 100 moving riders. Run labels denote arrival windows in seconds. Timings exclude actor setup. No live Gemini credentials. Deadline flag added after measurements.",
+  "pytest": "........                                                                 [100%]\n8 passed in 36.48s",
+  "smoke": "Batch confirmed\nLive ETA 1.4\nSupport tools ['fallback', 'fallback']\nBoth orders delivered",
+  "runs": {
+    "200_in_45": {
+      "http_and_events": {
+        "200": 5136,
+        "pings": 1012,
+        "201": 200,
+        "created": 200,
+        "batch_accepts": 41
+      },
+      "assigned": 200,
+      "delivered": 200,
+      "double_assignments": 0,
+      "capacity_violations": 0,
+      "elapsed_s": 55.63,
+      "dispatch_seconds": {
+        "50": 2.516,
+        "95": 6.058,
+        "99": 6.897
+      }
+    },
+    "300_in_120": {
+      "http_and_events": {
+        "200": 11676,
+        "pings": 2197,
+        "201": 300,
+        "created": 300,
+        "batch_accepts": 55
+      },
+      "assigned": 300,
+      "delivered": 300,
+      "double_assignments": 0,
+      "capacity_violations": 0,
+      "elapsed_s": 124.1,
+      "dispatch_seconds": {
+        "50": 1.645,
+        "95": 5.363,
+        "99": 7.019
+      }
+    },
+    "300_in_100": {
+      "http_and_events": {
+        "200": 9729,
+        "pings": 1886,
+        "201": 300,
+        "created": 300,
+        "batch_accepts": 45
+      },
+      "assigned": 300,
+      "delivered": 300,
+      "double_assignments": 0,
+      "capacity_violations": 0,
+      "elapsed_s": 106.7,
+      "dispatch_seconds": {
+        "50": 2.07,
+        "95": 4.402,
+        "99": 5.676
+      }
+    }
+  }
+}

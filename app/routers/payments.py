@@ -1,16 +1,20 @@
-﻿import hmac
 import hashlib
-import time
+import hmac
 import json
-from fastapi import APIRouter, Request, Depends
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+import time
+from decimal import Decimal
+
+from fastapi import APIRouter, Depends, Header, Request
+from sqlalchemy.dialects.postgresql import insert
+
+from app.common import publish
 from app.config import settings
-from app.database import get_db, redis_client
-from app.models import Order, WebhookEvent
+from app.database import get_db
 from app.errors import AppError
+from app.models import Order, WebhookEvent
 
 router = APIRouter(prefix="/api/payments", tags=["Payments"])
+
 
 def verify_signature(raw_body: bytes, sig_header: str, secret: str) -> None:
     if not sig_header:
@@ -29,52 +33,77 @@ def verify_signature(raw_body: bytes, sig_header: str, secret: str) -> None:
     except ValueError:
         raise AppError(401, "INVALID_TIMESTAMP", "Invalid timestamp in signature")
     if abs(int(time.time()) - ts) > 300:
-        raise AppError(401, "EXPIRED_SIGNATURE", "Webhook timestamp outside 5-minute tolerance")
+        raise AppError(
+            401, "EXPIRED_SIGNATURE", "Webhook timestamp outside 5-minute tolerance"
+        )
 
     signed_payload = f"{ts_str}.".encode("utf-8") + raw_body
-    expected = hmac.new(secret.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(expected, v1):
-        raise AppError(401, "INVALID_SIGNATURE", "HMAC-SHA256 signature verification failed")
+    expected = hmac.new(
+        secret.encode("utf-8"), signed_payload, hashlib.sha256
+    ).hexdigest()
+    if not v1.isascii() or not hmac.compare_digest(expected, v1):
+        raise AppError(
+            401, "INVALID_SIGNATURE", "HMAC-SHA256 signature verification failed"
+        )
 
-@router.post("/webhook")
-async def payment_webhook(request: Request, db: AsyncSession = Depends(get_db)):
-    raw_body = await request.body()
-    sig_header = request.headers.get("X-Signature", "")
-    verify_signature(raw_body, sig_header, settings.WEBHOOK_SECRET)
 
+@router.post(
+    "/webhook",
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "application/json": {
+                    "schema": {"type": "object"},
+                    "example": {
+                        "id": "evt-1",
+                        "type": "payment.succeeded",
+                        "data": {"order_id": "uuid", "amount": 100},
+                    },
+                }
+            },
+        }
+    },
+)
+async def payment_webhook(
+    request: Request,
+    signature: str = Header("", alias="X-Signature"),
+    db=Depends(get_db),
+):
+    raw = await request.body()
+    verify_signature(raw, signature, settings.WEBHOOK_SECRET)
     try:
-        payload = json.loads(raw_body.decode("utf-8"))
-    except Exception:
-        raise AppError(400, "INVALID_JSON", "Malformed JSON body")
-
-    event_id = payload.get("id")
-    event_type = payload.get("type")
-    data = payload.get("data", {})
-    order_id = data.get("order_id")
-
-    if not event_id or not event_type or not order_id:
-        raise AppError(400, "INVALID_PAYLOAD", "Missing id, type, or data.order_id")
-
-    # Idempotency / Replay protection
-    existing = await db.get(WebhookEvent, event_id)
-    if existing:
-        raise AppError(409, "DUPLICATE_WEBHOOK", f"Event {event_id} already processed")
-
-    db.add(WebhookEvent(event_id=event_id, event_type=event_type))
-
-    if event_type == "payment.succeeded":
-        res = await db.execute(select(Order).where(Order.id == order_id).with_for_update())
-        order = res.scalar_one_or_none()
-        if not order:
-            raise AppError(404, "ORDER_NOT_FOUND", "Order not found")
-        order.payment_status = "PAID"
-        if order.status == "PLACED":
-            order.status = "ACCEPTED"
-
+        payload = json.loads(raw)
+        event, kind, data = payload["id"], payload["type"], payload["data"]
+        oid, amount = data["order_id"], data["amount"]
+        if (
+            not all(isinstance(x, str) and 0 < len(x) <= 255 for x in (event, oid))
+            or kind != "payment.succeeded"
+            or type(amount) not in (float, int)
+        ):
+            raise ValueError
+    except (KeyError, ValueError, TypeError):
+        raise AppError(
+            400,
+            "INVALID_PAYLOAD",
+            "Expected payment.succeeded, event id, order id and numeric amount",
+        )
+    if not await db.scalar(
+        insert(WebhookEvent)
+        .values(event_id=event, event_type=kind)
+        .on_conflict_do_nothing()
+        .returning(WebhookEvent.event_id)
+    ):
+        raise AppError(409, "DUPLICATE_WEBHOOK", "Event processed")
+    o = await db.get(Order, oid, with_for_update=True)
+    if not o:
+        raise AppError(404, "ORDER_NOT_FOUND", "Unknown order")
+    if o.status != "PLACED" or o.payment_status != "PENDING":
+        raise AppError(409, "INVALID_STATE", "Order cannot be paid")
+    if Decimal(str(o.total)) != Decimal(str(amount)):
+        raise AppError(422, "AMOUNT_MISMATCH", "Incorrect amount")
+    o.status = "ACCEPTED"
+    o.payment_status = "PAID"
     await db.commit()
-    await redis_client.publish(f"order:track:{order_id}", json.dumps({
-        "type": "payment_succeeded",
-        "order_id": order_id,
-        "status": "ACCEPTED",
-    }))
-    return {"received": True, "event_id": event_id}
+    await publish(oid, type="payment_succeeded", status=o.status)
+    return {"received": True, "event_id": event}

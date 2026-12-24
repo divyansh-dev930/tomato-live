@@ -1,122 +1,130 @@
-﻿from datetime import datetime, timezone
+import asyncio
+import logging
+
+import httpx
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
-from google import genai
-from google.genai import types
-from app.config import settings
-from app.database import get_db, redis_client
-from app.models import Order, DispatchOffer
+from pydantic import BaseModel, Field
+from sqlalchemy import func, select
+
 from app.auth import get_current_actor
-from app.errors import AppError
-from app.routers.riders import calculate_eta_minutes
+from app.config import settings
+from app.database import AsyncSessionLocal
+from app.models import DispatchOffer, utcnow
+from app.routers.tracking import snapshot
 
 router = APIRouter(prefix="/api/support", tags=["AI Support"])
 
+
 class SupportAskRequest(BaseModel):
     order_id: str
-    question: str
+    question: str = Field(min_length=1, max_length=1000)
 
-def classify_delay_reason(order: Order, expired_offers: int) -> str:
-    age_min = (datetime.now(timezone.utc) - order.created_at).total_seconds() / 60.0
-    if order.status == "DELIVERED":
-        return "NONE"
-    if order.payment_status != "PAID":
-        return "PAYMENT_PENDING"
-    if order.status == "ACCEPTED" and age_min > 15:
-        return "KITCHEN_DELAY"
-    if order.status == "READY" and order.rider_id is None and (expired_offers > 0 or age_min > 5):
-        return "NO_RIDER_AVAILABLE"
-    if order.status == "PICKED_UP" and age_min > 25:
-        return "RIDER_EN_ROUTE_DELAY"
-    return "NONE"
 
-@router.post("/ask")
-async def ask_support(
-    req: SupportAskRequest,
-    actor: dict = Depends(get_current_actor),
-    db: AsyncSession = Depends(get_db),
-):
-    order = await db.get(Order, req.order_id)
-    if not order:
-        raise AppError(404, "ORDER_NOT_FOUND", "Order not found")
+async def get_order_snapshot(oid, actor):
+    o, data = await snapshot(oid, actor)
+    return o, dict(
+        status=o.status,
+        payment_status=o.payment_status,
+        assigned=bool(o.rider_id),
+        eta_minutes=data["eta_minutes"],
+    )
 
-    offers_res = await db.execute(select(DispatchOffer).where(DispatchOffer.order_id == order.id))
-    offers = offers_res.scalars().all()
-    expired_count = sum(1 for o in offers if o.status == "EXPIRED")
 
-    eta_min = None
-    rider_loc = None
-    if order.rider_id:
-        meta = await redis_client.hgetall(f"rider:meta:{order.rider_id}")
-        if meta and "lat" in meta:
-            rlat, rlng = float(meta["lat"]), float(meta["lng"])
-            rider_loc = {"lat": rlat, "lng": rlng}
-            tlat = order.pickup_lat if order.status == "READY" else order.drop_lat
-            tlng = order.pickup_lng if order.status == "READY" else order.drop_lng
-            eta_min = calculate_eta_minutes(rlat, rlng, tlat, tlng)
+async def get_dispatch_and_eta(oid, actor, current=None):
+    o, data = current or await get_order_snapshot(oid, actor)
+    async with AsyncSessionLocal() as db:
+        expired = await db.scalar(
+            select(func.count())
+            .select_from(DispatchOffer)
+            .where(DispatchOffer.order_id == oid, DispatchOffer.status == "EXPIRED")
+        )
+    age = (utcnow() - o.updated_at).total_seconds() / 60
+    reason = "NONE"
+    if o.status == "PLACED":
+        reason = "PAYMENT_PENDING"
+    elif o.status == "ACCEPTED" and age > 15:
+        reason = "KITCHEN_DELAY"
+    elif o.status == "READY" and not o.rider_id and (expired or age > 5):
+        reason = "NO_RIDER_AVAILABLE"
+    elif (
+        o.status in ("READY", "PICKED_UP")
+        and o.rider_id
+        and data["eta_minutes"] is None
+    ):
+        reason = "LOCATION_STALE"
+    elif o.status == "PICKED_UP" and age > 25:
+        reason = "RIDER_EN_ROUTE_DELAY"
+    return dict(**data, expired_offers=expired, delay_reason=reason)
 
-    delay_reason = classify_delay_reason(order, expired_count)
 
-    # Real tool functions grounded strictly in DB + Redis state
-    def get_order_snapshot() -> dict:
-        """Returns the exact live status, payment status, rider assignment, and total of the order."""
-        return {
-            "order_id": order.id,
-            "status": order.status,
-            "payment_status": order.payment_status,
-            "rider_id": order.rider_id,
-            "total": order.total,
-            "batch_id": order.batch_id,
-        }
-
-    def get_dispatch_and_eta() -> dict:
-        """Returns dispatch offer attempts, expired offers, live rider location, ETA, and ops delay reason."""
-        return {
-            "total_offers": len(offers),
-            "expired_offers": expired_count,
-            "rider_location": rider_loc,
-            "eta_minutes": eta_min,
-            "delay_reason": delay_reason,
-        }
-
-    answer = None
-    if settings.GEMINI_API_KEY:
-        try:
-            client = genai.Client(api_key=settings.GEMINI_API_KEY)
-            prompt = (
-                f"You are Tomato Live support. Answer the customer's question using ONLY the tool outputs. "
-                f"NEVER invent or guess an order status, ETA, or rider location. "
-                f"Customer question: {req.question}"
-            )
-            resp = client.models.generate_content(
-                model="gemini-2.5-flash",
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    tools=[get_order_snapshot, get_dispatch_and_eta],
-                    temperature=0.0,
-                ),
-            )
-            if resp and resp.text:
-                answer = resp.text.strip()
-        except Exception:
-            answer = None
-
-    # Grounded deterministic fallback if LLM is rate-limited or unreachable
-    if not answer:
-        eta_str = f" Estimated arrival is {eta_min} minutes." if eta_min is not None else ""
-        answer = (
-            f"Your order {order.id} is currently in status {order.status} "
-            f"(payment: {order.payment_status})."
-            f"{' A rider is assigned.' if order.rider_id else ' No rider is assigned yet.'}"
-            f"{eta_str} Delay classification: {delay_reason}."
+async def choose_tool(question):
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{settings.GEMINI_MODEL}:generateContent"
+    body = {
+        "contents": [{"role": "user", "parts": [{"text": question}]}],
+        "tools": [
+            {
+                "functionDeclarations": [
+                    {
+                        "name": "get_order_snapshot",
+                        "description": "Where is my order? Current status and ETA.",
+                    },
+                    {
+                        "name": "get_dispatch_and_eta",
+                        "description": "Why is it late? Dispatch attempts and delay.",
+                    },
+                ]
+            }
+        ],
+        "toolConfig": {"functionCallingConfig": {"mode": "ANY"}},
+    }
+    async with httpx.AsyncClient(timeout=6) as client:
+        resp = await client.post(
+            url, json=body, headers={"x-goog-api-key": settings.GEMINI_API_KEY}
+        )
+        resp.raise_for_status()
+        return next(
+            p["functionCall"]["name"]
+            for p in resp.json()["candidates"][0]["content"]["parts"]
+            if "functionCall" in p
         )
 
-    return {
-        "order_id": order.id,
-        "status": order.status,
-        "delay_reason": delay_reason,
-        "eta_minutes": eta_min,
-        "answer": answer,
+
+@router.post("/ask")
+async def ask_support(req: SupportAskRequest, actor=Depends(get_current_actor)):
+    await snapshot(req.order_id, actor)
+    tool = "fallback"
+    if settings.GEMINI_API_KEY:
+        try:
+            name = await asyncio.wait_for(choose_tool(req.question), 8)
+            if name in ("get_order_snapshot", "get_dispatch_and_eta"):
+                tool = name
+        except Exception as exc:
+            logging.warning("Support fallback %s", type(exc).__name__)
+    current = (
+        await get_order_snapshot(req.order_id, actor)
+        if tool == "get_order_snapshot"
+        else None
+    )
+    data = await get_dispatch_and_eta(req.order_id, actor, current)
+    reason = {
+        "NONE": "No delay is confirmed.",
+        "PAYMENT_PENDING": "Payment has not cleared.",
+        "KITCHEN_DELAY": "The restaurant is still preparing your order.",
+        "NO_RIDER_AVAILABLE": "We are still looking for a rider.",
+        "LOCATION_STALE": "The rider's last location has expired.",
+        "RIDER_EN_ROUTE_DELAY": "The delivery leg is taking longer than expected.",
     }
+    status = {
+        "PLACED": "We received your order.",
+        "ACCEPTED": "The restaurant has accepted your order.",
+        "READY": "Your order is ready for pickup.",
+        "PICKED_UP": "Your rider has picked up your order.",
+        "DELIVERED": "Your order has been delivered.",
+        "CANCELLED": "Your order was cancelled.",
+    }
+    answer = status[data["status"]]
+    if data["eta_minutes"] is not None:
+        answer += f" Estimated arrival in {data['eta_minutes']} minutes."
+    if tool != "get_order_snapshot" or data["delay_reason"] != "NONE":
+        answer += " " + reason[data["delay_reason"]]
+    return dict(order_id=req.order_id, **data, answer=answer, tool_used=tool)

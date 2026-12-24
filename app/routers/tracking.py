@@ -1,63 +1,77 @@
-﻿import asyncio
+import asyncio
 import json
+
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
-from sqlalchemy.ext.asyncio import AsyncSession
-from app.database import get_db, redis_client
-from app.models import Order
+
 from app.auth import get_current_actor
+from app.common import authorize, eta, position
+from app.database import AsyncSessionLocal, redis_client
 from app.errors import AppError
-from app.routers.riders import calculate_eta_minutes
+from app.models import Order
+from app.routers.riders import active
 
 router = APIRouter(prefix="/api/orders", tags=["Realtime Tracking"])
 
-@router.get("/{order_id}/track")
+
+async def snapshot(order_id, actor):
+    async with AsyncSessionLocal() as db:
+        o = await db.get(Order, order_id)
+        if not o:
+            raise AppError(404, "ORDER_NOT_FOUND", "Unknown order")
+        authorize(actor, o)
+        peer = (
+            await db.scalar(
+                active(o.rider_id).where(Order.batch_id == o.batch_id, Order.id != o.id)
+            )
+            if o.batch_id
+            else None
+        )
+    pos = await position(o.rider_id) if o.status in ("READY", "PICKED_UP") else None
+    return o, dict(
+        type="snapshot",
+        order_id=o.id,
+        status=o.status,
+        rider_id=o.rider_id,
+        location=dict(lat=pos[0], lng=pos[1]) if pos else None,
+        eta_minutes=eta(pos, o, peer) if pos else None,
+    )
+
+
+@router.get(
+    "/{order_id}/track",
+    response_class=StreamingResponse,
+    responses={200: {"content": {"text/event-stream": {}}}},
+)
 async def track_order_sse(
-    order_id: str,
-    request: Request,
-    actor: dict = Depends(get_current_actor),
-    db: AsyncSession = Depends(get_db),
+    order_id: str, request: Request, actor=Depends(get_current_actor)
 ):
-    order = await db.get(Order, order_id)
-    if not order:
-        raise AppError(404, "ORDER_NOT_FOUND", "Order not found")
+    await snapshot(order_id, actor)
 
-    async def event_stream():
-        # Send immediate initial snapshot with ETA
-        eta = None
-        rider_loc = None
-        if order.rider_id:
-            meta = await redis_client.hgetall(f"rider:meta:{order.rider_id}")
-            if meta and "lat" in meta and "lng" in meta:
-                rlat, rlng = float(meta["lat"]), float(meta["lng"])
-                rider_loc = {"lat": rlat, "lng": rlng}
-                tlat = order.pickup_lat if order.status == "READY" else order.drop_lat
-                tlng = order.pickup_lng if order.status == "READY" else order.drop_lng
-                eta = calculate_eta_minutes(rlat, rlng, tlat, tlng)
-
-        snapshot = {
-            "type": "snapshot",
-            "order_id": order.id,
-            "status": order.status,
-            "rider_id": order.rider_id,
-            "location": rider_loc,
-            "eta_minutes": eta,
-        }
-        yield f"data: {json.dumps(snapshot)}\n\n"
-
-        pubsub = redis_client.pubsub()
-        await pubsub.subscribe(f"order:track:{order_id}")
-        try:
-            while True:
-                if await request.is_disconnected():
+    async def stream():
+        async with redis_client.pubsub() as sub:
+            await sub.subscribe("order:track:" + order_id)
+            while not await request.is_disconnected():
+                o, data = await snapshot(order_id, actor)
+                yield "data: " + json.dumps(data) + "\n\n"
+                if o.status in ("CANCELLED", "DELIVERED"):
                     break
-                msg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
-                if msg and msg.get("data"):
-                    yield f"data: {msg['data']}\n\n"
-                else:
-                    await asyncio.sleep(0.2)
-        finally:
-            await pubsub.unsubscribe(f"order:track:{order_id}")
-            await pubsub.close()
+                end = asyncio.get_running_loop().time() + 12
+                while asyncio.get_running_loop().time() < end:
+                    msg = await sub.get_message(
+                        ignore_subscribe_messages=True, timeout=1
+                    )
+                    if msg:
+                        yield "data: " + msg["data"] + "\n\n"
+                        if json.loads(msg["data"]).get("status") in (
+                            "CANCELLED",
+                            "DELIVERED",
+                        ):
+                            return
+                yield ": heartbeat\n\n"
 
-    return StreamingResponse(event_stream(), media_type="text/event-stream")
+    return StreamingResponse(
+        stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )

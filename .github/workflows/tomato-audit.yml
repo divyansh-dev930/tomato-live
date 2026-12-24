@@ -1,0 +1,27 @@
+name: Tomato audit
+on:
+  push:
+    branches: [tomato-audit, main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test and simulate isolated traffic
+        run: |
+          set -eu
+          audit() { docker compose -f compose.audit.yml "$@"; }
+          trap 'audit down -v' EXIT
+          audit up -d --build --wait
+          audit exec -T api python -m pytest -q
+          audit exec -T api python -m scripts.smoke
+          audit exec -T api python -m scripts.simulator --orders 200 --seconds 120
+          audit down -v
+          audit up -d --wait
+          audit exec -T api python -m scripts.simulator --orders 300 --seconds 100 --deadline 120

@@ -1,31 +1,43 @@
-# Architecture - Tomato Live
-
-## System Diagram
+# Tomato Live architecture
 
 ```mermaid
-flowchart LR
-    C[Customer / Restaurant / Rider] --> API[FastAPI Backend on Render]
-    API --> PG[(Neon PostgreSQL - Orders, Actors, Offers, Locks)]
-    API --> RD[(Upstash Redis - GEO Locations, Pub/Sub, Rate Limit)]
-    API --> AI[Gemini API - Grounded Tool-Calling Support]
-    W[Payment Webhook Provider] -->|HMAC-SHA256| API
-    BG[Async Dispatch Worker] <--> PG
-    BG <--> RD
+flowchart TD
+    Client[Customer, rider or restaurant] --> API[FastAPI]
+    Provider[Mock payment provider] --> API
+    API --> DB[(PostgreSQL)]
+    API --> Cache[(Redis GEO and heartbeats)]
+    DB --> Worker[Four dispatch workers]
+    Worker --> Cache
+    Worker --> DB
+    API --> Model[Gemini tool selection]
+    API --> Events[Redis Pub/Sub]
+    Events --> SSE[Authorized SSE snapshots and updates]
+    SSE --> Client
 ```
 
-## Data Model
-- actors: id, role, name, lat, lng, capacity, active_orders
-- orders: id, customer_id, restaurant_id, rider_id, status, payment_status, total, surge_multiplier, batch_id
-- dispatch_offers: id, order_id, rider_id, status, expires_at
-- idempotency_keys: key (PK), actor_id, response_status, response_body
-- webhook_events: event_id (PK), event_type, processed_at
+## Data and consistency
 
-## Key Design Decisions
-1. Preventing Double Assignment: accept_dispatch_offer acquires PostgreSQL row-level SELECT FOR UPDATE locks on dispatch_offers, orders, and actors inside one transaction.
-2. Late Acceptance After Timeout: Offers carry expires_at = created_at + 30s. Late accepts return 410 Gone; the worker sweeps expired offers every 5s and re-queues the order.
-3. Scaling Location Writes: 5-second GPS pings write only to Redis (GEOADD, ZADD, HSET in a pipeline), avoiding Postgres write amplification.
+Actors store role, capacity and active load. Orders store ownership, state, payment, coordinates, surge and batch. Dispatch offers link a rider and an order with expiry. A dispatch job has one primary key per order and a due time. Order receipts use actor and key as a composite identity. Webhook events have unique provider IDs.
 
-## Trade-offs
-1. **Redis-only GPS Pings vs. Postgres History:** Storing 5-second rider pings exclusively in Redis (`GEOADD` + `ZADD` + `HSET`) prevents PostgreSQL write amplification and keeps nearest-rider queries sub-millisecond, at the trade-off of not persisting full historical GPS breadcrumb trails in SQL.
-2. **Pessimistic Row Locking (`SELECT FOR UPDATE`) vs. Optimistic Locking:** Row-level locks inside a single transaction guarantee zero double-assignments and strict rider capacity enforcement under heavy contention, trading a small amount of lock wait time for strong correctness.
-3. **SSE + Redis Pub/Sub vs. WebSockets:** Server-Sent Events are lightweight, work cleanly over standard HTTP/proxies (like Render/Cloudflare), and automatically reconnect, though they are unidirectional (server-to-client) rather than full-duplex.
+New tables are created on startup. The old idempotency_keys table remains untouched. Avoid replaying pre-upgrade requests across the cutover because new receipts begin empty. Drain the old worker before switching. Do not run mixed versions against the same services. The maintenance loop recovers unassigned READY orders. No prior Redis queue is consumed.
+
+- Concurrent creations compete for one receipt using INSERT ON CONFLICT. Rollback releases the claim. A changed payload conflicts.
+- The payment signature covers the timestamp, a dot and the exact raw bytes. A five-minute window, unique event ID, amount check and locked PLACED order guard the transition to ACCEPTED.
+- READY and the scheduled job commit together. Four consumers select due jobs with FOR UPDATE OF orders SKIP LOCKED. Another worker can service a different order. Failure rolls back job changes. An empty queue uses short polling, which costs idle database queries.
+- The worker searches Redis GEO in distance order and filters heartbeats older than 60 seconds. It counts reservations and locks the rider before issuing an offer. The job remains due at expiry. A late acceptance can also reschedule it. Recently expired riders cool down for 30 seconds.
+- Acceptance locks order, offer and rider in that order. The transaction checks freshness, capacity, ownership, payment and status, expires siblings and increments load. Cancellation before pickup invalidates pending offers. Completion and cancellation release capacity. Peer locks use SKIP LOCKED, so a contested pair can miss batching.
+- The signed-in actor must own the resource or have explicit admin access. A rider cannot update another rider's location. The test hook deliberately returns three non-admin roles.
+
+## Delivery estimates and bonuses
+
+A Redis pipeline writes GEO position, heartbeat and 60-second metadata. SQL still reads active orders per ping. Lua removes stale heartbeats and GEO members together. SSE subscribes before its current snapshot and sends fresh snapshots every 12 seconds. Reconnection recovers current state, without replaying all missed events.
+
+A two-order batch requires both orders READY, pickups within 1.5 km, drops within 2 km and additional travel of at most 1.5 km per order. The route visits pickups and then drops in creation order. Independent assignments may share a rider without forming a batch. ETA sums remaining route legs using great-circle distance, road factor 1.35 and assumed speed 25 km/h. Actual traffic and restaurant waiting time are unknown.
+
+Near-term jobs in a local coordinate box approximate demand. Remaining slots within 10 km approximate supply. Demand above supply expands the initial radius to 12.5 km, above twice supply to 15 km. During surge free riders take priority. Search can expand to 50 km after waiting. Customer totals remain unchanged.
+
+Sliding windows use a verified actor and operation group, with separate anonymous, seed and payment IP buckets. Locations allow 60 per rider per minute, seed 30 per IP, payments 1200 per IP. Redis failure logs an error and allows requests through. Redis remains necessary for dispatch and tracking.
+
+## Support
+
+Gemini chooses get_order_snapshot or get_dispatch_and_eta. Neither accepts a model-provided order ID. Server-side facts determine the text, so provider prose cannot introduce a new order state. Delay labels use payment, expired offers, location freshness and time since the last order update. That timestamp is a proxy for stage duration. The fallback uses the same facts and reports tool_used as fallback.
