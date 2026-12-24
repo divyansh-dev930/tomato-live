@@ -95,12 +95,14 @@ async def smoke(base):
         for q in ("Where is my order?", "Why is it late?"):
             info = await post("support/ask", a, dict(question=q, order_id=orders[0]))
             assert info["status"] == "PICKED_UP"
-            modes.append(info["tool_used"])
+            modes.append(info.get("tool_used", "MISSING"))
         print("Support tools", modes)
         for oid in orders:
             result = await post(f"orders/{oid}/status", r, {"status": "DELIVERED"})
             assert result["status"] == "DELIVERED"
         print("Both orders delivered")
+        if any(m not in ("fallback", "get_order_snapshot", "get_dispatch_and_eta") for m in modes):
+            raise SystemExit("Missing or invalid tool_used. Check Render deployment.")
         if "fallback" in modes and base.startswith("https"):
             raise SystemExit("Check Gemini key, model and quota. Fallback detected.")
 

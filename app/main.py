@@ -1,4 +1,5 @@
 import asyncio
+import os
 import logging
 import time
 import uuid
@@ -135,7 +136,7 @@ async def rate_limit_middleware(request: Request, call_next):
 
 @app.get("/health", tags=["Health"])
 async def health():
-    return {"status": "ok", "service": "tomato-live"}
+    return {"status": "ok", "service": "tomato-live", "commit": os.getenv("RENDER_GIT_COMMIT", "local")}
 
 
 app.include_router(eval_router.router)

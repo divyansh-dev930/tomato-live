@@ -77,7 +77,7 @@ async def choose_tool(question):
         ],
         "toolConfig": {"functionCallingConfig": {"mode": "ANY"}},
     }
-    async with httpx.AsyncClient(timeout=6) as client:
+    async with httpx.AsyncClient(timeout=15) as client:
         resp = await client.post(
             url, json=body, headers={"x-goog-api-key": settings.GEMINI_API_KEY}
         )
@@ -93,11 +93,17 @@ async def choose_tool(question):
 async def ask_support(req: SupportAskRequest, actor=Depends(get_current_actor)):
     await snapshot(req.order_id, actor)
     tool = "fallback"
-    if settings.GEMINI_API_KEY:
+    if not settings.GEMINI_API_KEY.strip():
+        logging.warning("Gemini missing GEMINI_API_KEY")
+    else:
         try:
-            name = await asyncio.wait_for(choose_tool(req.question), 8)
+            name = await asyncio.wait_for(choose_tool(req.question), 18)
             if name in ("get_order_snapshot", "get_dispatch_and_eta"):
                 tool = name
+            else:
+                logging.warning("Gemini unexpected tool")
+        except httpx.HTTPStatusError as exc:
+            logging.warning("Gemini HTTP %s model=%s", exc.response.status_code, settings.GEMINI_MODEL)
         except Exception as exc:
             logging.warning("Support fallback %s", type(exc).__name__)
     current = (
