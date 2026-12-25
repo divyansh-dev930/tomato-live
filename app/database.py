@@ -12,7 +12,12 @@ if "neon.tech" in settings.DATABASE_URL or "ssl=require" in settings.DATABASE_UR
 
 db_url = settings.DATABASE_URL.split("?")[0]
 engine = create_async_engine(
-    db_url, echo=False, pool_size=15, max_overflow=25, connect_args=connect_args
+    db_url,
+    echo=False,
+    pool_pre_ping=True,
+    pool_size=15,
+    max_overflow=25,
+    connect_args=connect_args,
 )
 AsyncSessionLocal = async_sessionmaker(
     engine, class_=AsyncSession, expire_on_commit=False

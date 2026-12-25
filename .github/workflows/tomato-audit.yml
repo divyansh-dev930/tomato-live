@@ -21,7 +21,9 @@ jobs:
           audit up -d --build --wait
           audit exec -T api python -m pytest -q
           audit exec -T api python -m scripts.smoke
-          audit exec -T api python -m scripts.simulator --orders 200 --seconds 120
+          audit down -v
+          audit up -d --wait
+          audit exec -T api python -m scripts.simulator --orders 200 --seconds 60
           audit down -v
           audit up -d --wait
           audit exec -T api python -m scripts.simulator --orders 300 --seconds 100 --deadline 120

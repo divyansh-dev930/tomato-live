@@ -1,0 +1,77 @@
+{
+  "date": "2026-12-25",
+  "base": "230f15b97832c7377cef6b1e11436a83534abc05",
+  "revision_local": {
+    "environment": "PostgreSQL 16.2, Redis 6.2.14, Python 3.12, single Uvicorn process, isolated synthetic data",
+    "pytest_and_smoke": [
+      "..............                                                           [100%]",
+      "14 passed in 34.48s",
+      "Actor contract, amount validation and role checks passed",
+      "Surge, batch, replay protection, cancellation and limit headers confirmed",
+      "Live ETA 1.4",
+      "SSE reconnect confirmed",
+      "Support tools ['fallback', 'fallback']",
+      "Both orders delivered"
+    ],
+    "simulator": "100 moving riders in each isolated run. Synthetic accelerated deliveries. Elapsed times start after actor setup. 300 orders submitted over 100 seconds with a 120-second completion deadline. Local API measurements only.",
+    "runs": {
+      "200_over_60": {
+        "http_and_events": {
+          "200": 7277,
+          "pings": 1188,
+          "201": 200,
+          "created": 200,
+          "batch_accepts": 38
+        },
+        "assigned": 200,
+        "delivered": 200,
+        "double_assignments": 0,
+        "capacity_violations": 0,
+        "elapsed_s": 63.68,
+        "dispatch_seconds": {
+          "50": 1.085,
+          "95": 2.182,
+          "99": 2.579
+        }
+      },
+      "300_over_100": {
+        "http_and_events": {
+          "200": 12341,
+          "pings": 1910,
+          "201": 300,
+          "created": 300,
+          "batch_accepts": 53
+        },
+        "assigned": 300,
+        "delivered": 300,
+        "double_assignments": 0,
+        "capacity_violations": 0,
+        "elapsed_s": 103.72,
+        "dispatch_seconds": {
+          "50": 0.766,
+          "95": 1.81,
+          "99": 2.861
+        }
+      }
+    }
+  },
+  "base_live": {
+    "scope": "Public Render service before revision. HTTP checks using curl because direct httpx DNS and certificate verification failed. No live credentials recorded.",
+    "health_docs_openapi": 200,
+    "delays": 404,
+    "support_without_token": 401,
+    "support_tools": [
+      "get_order_snapshot",
+      "get_dispatch_and_eta"
+    ],
+    "support_status": "PICKED_UP",
+    "batch": true,
+    "delivery_updates_200": 2,
+    "sse": "CANCELLED snapshot on a separate order. Moving ETA stream tested locally only.",
+    "reproduced_before_fixes": [
+      "Items totalling 6 with submitted total 7 returned 201 and stored 7",
+      "Paid ACCEPTED retry returned 409",
+      "Customer cancellation at READY returned 200"
+    ]
+  }
+}

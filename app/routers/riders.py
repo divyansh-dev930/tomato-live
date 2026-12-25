@@ -1,3 +1,4 @@
+import logging
 import time
 import uuid
 
@@ -9,7 +10,7 @@ from app.common import Point, compatible, eta, publish
 from app.database import get_db, redis_client
 from app.errors import AppError
 from app.models import Actor, DispatchJob, DispatchOffer, Order, utcnow
-from app.services.dispatch_worker import schedule
+from app.services.dispatch_worker import schedule, wake_workers
 
 router = APIRouter(prefix="/api/riders", tags=["Riders & Dispatch"])
 
@@ -32,13 +33,34 @@ async def update_rider_location(
 ):
     now = time.time()
     data = dict(lat=ping.lat, lng=ping.lng, updated_at=now)
-    pipe = redis_client.pipeline()
-    pipe.geoadd("riders:geo", (ping.lng, ping.lat, rider_id))
-    pipe.zadd("riders:heartbeat", {rider_id: now}, gt=True)
-    pipe.hset("rider:meta:" + rider_id, mapping=data)
-    pipe.expire("rider:meta:" + rider_id, 60)
-    await pipe.execute()
-    orders = (await db.scalars(active(rider_id))).all()
+    key = "dispatch:activity:" + rider_id
+    # Keep coordinates, freshness and metadata in the same update order.
+    written, activity = await redis_client.eval(
+        """
+        local prev = redis.call('ZSCORE', KEYS[2], ARGV[1])
+        if prev and tonumber(prev) > tonumber(ARGV[2]) then return {0, false} end
+        redis.call('GEOADD', KEYS[1], ARGV[3], ARGV[4], ARGV[1])
+        redis.call('ZADD', KEYS[2], ARGV[2], ARGV[1])
+        redis.call('HSET', KEYS[3], 'lat', ARGV[4], 'lng', ARGV[3], 'updated_at', ARGV[2])
+        redis.call('EXPIRE', KEYS[3], 60)
+        return {1, redis.call('GET', KEYS[4])}
+        """,
+        4,
+        "riders:geo",
+        "riders:heartbeat",
+        "rider:meta:" + rider_id,
+        key,
+        rider_id,
+        now,
+        ping.lng,
+        ping.lat,
+    )
+    if not written:
+        return dict(status="ok", rider_id=rider_id, **data)
+    orders = [] if activity == "idle" else (await db.scalars(active(rider_id))).all()
+    if not orders and activity is None:
+        # An assignment committed during the SQL read takes precedence.
+        await redis_client.set(key, "idle", ex=15, nx=True)
     for o in orders:
         peer = next(
             (
@@ -98,6 +120,7 @@ async def accept_dispatch_offer(
         f.status = "EXPIRED"
         await schedule(db, oid)
         await db.commit()
+        wake_workers()
         raise AppError(410, "OFFER_EXPIRED", "Offer expired")
     if not rider or rider.active_orders >= rider.capacity:
         raise AppError(409, "RIDER_AT_CAPACITY", "Capacity reached")
@@ -128,6 +151,10 @@ async def accept_dispatch_offer(
     if job:
         await db.delete(job)
     await db.commit()
+    try:
+        await redis_client.set("dispatch:activity:" + rider_id, "assigned", ex=30)
+    except Exception:
+        logging.warning("Activity hint unavailable after assignment")
     await publish(
         oid,
         type="rider_assigned",

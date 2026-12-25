@@ -28,6 +28,8 @@ def verify_signature(raw_body: bytes, sig_header: str, secret: str) -> None:
     v1 = parts.get("v1")
     if not ts_str or not v1:
         raise AppError(401, "INVALID_SIGNATURE_FORMAT", "Expected t=<ts>,v1=<hex>")
+    if not ts_str.isascii() or not ts_str.isdecimal():
+        raise AppError(401, "INVALID_TIMESTAMP", "Invalid timestamp in signature")
     try:
         ts = int(ts_str)
     except ValueError:

@@ -139,6 +139,21 @@ async def health():
     return {"status": "ok", "service": "tomato-live", "commit": os.getenv("RENDER_GIT_COMMIT", "local")}
 
 
+@app.get("/readyz", tags=["Health"])
+async def readiness():
+    async def probe():
+        async with engine.connect() as conn:
+            await conn.exec_driver_sql("SELECT 1")
+        if not await redis_client.ping():
+            raise RuntimeError("Cache unavailable")
+
+    try:
+        await asyncio.wait_for(probe(), timeout=8)
+    except Exception:
+        return JSONResponse(status_code=503, content={"status": "unavailable"})
+    return {"status": "ready"}
+
+
 app.include_router(eval_router.router)
 app.include_router(orders.router)
 app.include_router(payments.router)

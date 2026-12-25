@@ -2,14 +2,14 @@ import asyncio
 import logging
 
 import httpx
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 
-from app.auth import get_current_actor
+from app.auth import get_current_actor, require_roles
 from app.config import settings
-from app.database import AsyncSessionLocal
-from app.models import DispatchOffer, utcnow
+from app.database import AsyncSessionLocal, redis_client
+from app.models import Order, DispatchOffer, utcnow
 from app.routers.tracking import snapshot
 
 router = APIRouter(prefix="/api/support", tags=["AI Support"])
@@ -38,6 +38,14 @@ async def get_dispatch_and_eta(oid, actor, current=None):
             .select_from(DispatchOffer)
             .where(DispatchOffer.order_id == oid, DispatchOffer.status == "EXPIRED")
         )
+    return dict(
+        **data,
+        expired_offers=expired,
+        delay_reason=delay_reason(o, expired, data["eta_minutes"] is None),
+    )
+
+
+def delay_reason(o, expired, stale):
     age = (utcnow() - o.updated_at).total_seconds() / 60
     reason = "NONE"
     if o.status == "PLACED":
@@ -46,15 +54,53 @@ async def get_dispatch_and_eta(oid, actor, current=None):
         reason = "KITCHEN_DELAY"
     elif o.status == "READY" and not o.rider_id and (expired or age > 5):
         reason = "NO_RIDER_AVAILABLE"
-    elif (
-        o.status in ("READY", "PICKED_UP")
-        and o.rider_id
-        and data["eta_minutes"] is None
-    ):
+    elif o.status in ("READY", "PICKED_UP") and o.rider_id and stale:
         reason = "LOCATION_STALE"
     elif o.status == "PICKED_UP" and age > 25:
         reason = "RIDER_EN_ROUTE_DELAY"
-    return dict(**data, expired_offers=expired, delay_reason=reason)
+    return reason
+
+
+@router.get("/delays")
+async def delays(
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    actor=Depends(require_roles("admin")),
+):
+    expired = (
+        select(func.count())
+        .select_from(DispatchOffer)
+        .where(DispatchOffer.order_id == Order.id, DispatchOffer.status == "EXPIRED")
+        .scalar_subquery()
+    )
+    async with AsyncSessionLocal() as db:
+        rows = (
+            await db.execute(
+                select(Order, expired)
+                .where(Order.status.in_(["PLACED", "ACCEPTED", "READY", "PICKED_UP"]))
+                .order_by(Order.created_at, Order.id)
+                .offset(offset)
+                .limit(limit)
+            )
+        ).all()
+    ids = list({o.rider_id for o, _ in rows if o.rider_id})
+    beats = await redis_client.zmscore("riders:heartbeat", ids) if ids else []
+    fresh = {
+        rid
+        for rid, beat in zip(ids, beats)
+        if beat and beat > utcnow().timestamp() - 60
+    }
+    return {
+        "orders": [
+            dict(
+                order_id=o.id,
+                status=o.status,
+                expired_offers=n,
+                delay_reason=delay_reason(o, n, o.rider_id not in fresh),
+            )
+            for o, n in rows
+        ]
+    }
 
 
 async def choose_tool(question):
@@ -91,6 +137,10 @@ async def choose_tool(question):
 
 @router.post("/ask")
 async def ask_support(req: SupportAskRequest, actor=Depends(get_current_actor)):
+    if not req.question.strip():
+        from app.errors import AppError
+
+        raise AppError(422, "INVALID_QUESTION", "Question cannot be blank")
     await snapshot(req.order_id, actor)
     tool = "fallback"
     if not settings.GEMINI_API_KEY.strip():
@@ -103,7 +153,11 @@ async def ask_support(req: SupportAskRequest, actor=Depends(get_current_actor)):
             else:
                 logging.warning("Gemini unexpected tool")
         except httpx.HTTPStatusError as exc:
-            logging.warning("Gemini HTTP %s model=%s", exc.response.status_code, settings.GEMINI_MODEL)
+            logging.warning(
+                "Gemini HTTP %s model=%s",
+                exc.response.status_code,
+                settings.GEMINI_MODEL,
+            )
         except Exception as exc:
             logging.warning("Support fallback %s", type(exc).__name__)
     current = (

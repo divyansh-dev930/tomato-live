@@ -1,3 +1,5 @@
+from decimal import Decimal, ROUND_HALF_UP
+from app.services.dispatch_worker import wake_workers
 import hashlib
 import json
 from typing import Annotated
@@ -42,9 +44,11 @@ class UpdateStatusRequest(BaseModel):
 
 def serialize_order(o):
     return {
-        c.name: getattr(o, c.name).isoformat()
-        if c.name.endswith("_at")
-        else getattr(o, c.name)
+        c.name: (
+            getattr(o, c.name).isoformat()
+            if c.name.endswith("_at")
+            else getattr(o, c.name)
+        )
         for c in Order.__table__.columns
     }
 
@@ -82,7 +86,16 @@ async def create_order(
         raise AppError(404, "RESTAURANT_NOT_FOUND", "Unknown restaurant")
     if not cust:
         raise AppError(403, "FORBIDDEN", "Unknown customer")
-    total = round(req.total or sum(i.price * i.qty for i in req.items), 2)
+    amount = Decimal(str(req.total or 0))
+    if req.items:
+        computed = sum(Decimal(str(i.price)) * i.qty for i in req.items)
+        if computed > 10**10:
+            raise AppError(422, "INVALID_TOTAL", "Order exceeds limit")
+        computed = computed.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if req.total is not None and computed != amount:
+            raise AppError(422, "TOTAL_MISMATCH", "Total must match priced items")
+        amount = computed
+    total = round(float(amount), 2)
     if not 0 < total <= 1e10:
         raise AppError(422, "INVALID_TOTAL", "Supply positive total or priced items")
     fields = req.model_dump(exclude_none=True)
@@ -143,6 +156,16 @@ async def update_order_status(
     }
     if actor["role"] != "admin" and actor["role"] not in roles.get(target, []):
         raise AppError(403, "FORBIDDEN", "Role cannot perform transition")
+    if (
+        actor["role"] == "restaurant"
+        and target == o.status == "ACCEPTED"
+        and o.payment_status == "PAID"
+    ):
+        return serialize_order(o)
+    if actor["role"] == "customer" and target == "CANCELLED" and o.status == "READY":
+        raise AppError(
+            409, "ILLEGAL_TRANSITION", "Customer cancellation closed at READY"
+        )
     if target not in LEGAL.get(o.status, set()):
         raise AppError(409, "ILLEGAL_TRANSITION", "Illegal transition")
     if target != "CANCELLED" and o.payment_status != "PAID":
@@ -165,5 +188,7 @@ async def update_order_status(
             rider = await db.get(Actor, o.rider_id, with_for_update=True)
             rider.active_orders = max(0, rider.active_orders - 1)
     await db.commit()
+    if target == "READY":
+        wake_workers()
     await publish(o.id, type="status_update", status=target, rider_id=o.rider_id)
     return serialize_order(o)

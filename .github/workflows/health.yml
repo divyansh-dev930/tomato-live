@@ -1,0 +1,16 @@
+name: Tomato evaluation health
+on:
+  schedule:
+    - cron: '4,14,24,34,44,54 * * 12,1 *'
+  workflow_dispatch:
+permissions: {}
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check the public service through January 31 IST
+        run: |
+          set -euo pipefail
+          [ "$(date -u +%s)" -lt "$(date -u -d '2027-01-31 18:30 UTC' +%s)" ] || exit 0
+          curl --fail --silent --show-error --max-time 75 --retry 1 https://tomato-live-bk91.onrender.com/health | jq -e '.status=="ok" and .service=="tomato-live"'

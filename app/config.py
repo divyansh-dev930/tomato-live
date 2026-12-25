@@ -10,7 +10,7 @@ class Settings(BaseSettings):
     WEBHOOK_SECRET: str
     ENABLE_EVAL_HOOKS: bool = False
     GEMINI_API_KEY: str = ""
-    GEMINI_MODEL: str = "gemini-2.5-flash"
+    GEMINI_MODEL: str = "gemini-3.5-flash-lite"
     RATE_LIMIT_PER_MIN: int = 300
 
     model_config = SettingsConfigDict(

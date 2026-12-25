@@ -1,3 +1,4 @@
+from collections import Counter
 import asyncio
 import logging
 import time
@@ -18,6 +19,12 @@ async def schedule(db, oid):
     )
 
 
+def prioritize(nearby, offers):
+    attempts = Counter(f.rider_id for f in offers)
+    nearby.sort(key=lambda pair: attempts[pair[0]])
+    return attempts
+
+
 async def process(db):
     now = utcnow()
     pair = (
@@ -33,7 +40,7 @@ async def process(db):
     if not pair:
         return False
     o, job = pair
-    if o.status != "READY" or o.rider_id:
+    if o.status != "READY" or o.payment_status != "PAID" or o.rider_id:
         await db.delete(job)
         return True
     offers = (
@@ -106,16 +113,10 @@ async def process(db):
         d <= radius and slots.get(r, 0) > 0 for r, d in nearby
     ):
         radius = 50
-    # In a surge, prioritize free riders so distant pickups do not stack on busy riders.
-    if o.surge_multiplier > 1:
-        busy = set(
-            (
-                await db.scalars(
-                    select(Actor.id).where(Actor.id.in_(ids), Actor.active_orders > 0)
-                )
-            ).all()
-        )
-        nearby.sort(key=lambda pair: pair[0] in busy)
+    # Surge expands the eligible radius. GEO distance breaks ties within a round.
+    attempts = prioritize(nearby, offers)
+    if attempts:
+        radius = 50
     for rid, d in nearby:
         if d > radius or slots.get(rid, 0) <= 0:
             continue
@@ -123,6 +124,10 @@ async def process(db):
             select(Actor).where(Actor.id == rid).with_for_update(skip_locked=True)
         )
         if not rider:
+            # Do not skip a locked first choice in favour of a repeat.
+            if attempts and not attempts[rid]:
+                job.due = now + timedelta(milliseconds=150)
+                return True
             continue
         held = await db.scalar(
             select(func.count())
@@ -146,19 +151,37 @@ async def process(db):
     return True
 
 
+_signal = asyncio.Event()
+
+
+def wake_workers():
+    global _signal
+    previous, _signal = _signal, asyncio.Event()
+    previous.set()
+
+
 async def dispatch_worker_loop():
     while True:
         try:
+            # Capture before checking the queue to avoid losing a concurrent commit.
+            signal = _signal
             async with AsyncSessionLocal.begin() as db:
                 worked = await process(db)
+                if not worked:
+                    due = await db.scalar(select(func.min(DispatchJob.due)))
             if not worked:
-                await asyncio.sleep(0.35)
+                delay = max(0.2, (due - utcnow()).total_seconds()) if due else 300
+                try:
+                    await asyncio.wait_for(signal.wait(), min(delay, 300))
+                except asyncio.TimeoutError:
+                    pass
         except Exception:
             logging.exception("Dispatch rolled back")
             await asyncio.sleep(1)
 
 
 async def maintain():
+    next_recovery = 0
     while True:
         try:
             # Compare and remove atomically so a concurrent fresh ping survives.
@@ -173,17 +196,25 @@ async def maintain():
                 "riders:geo",
                 time.time() - 60,
             )
+            if time.monotonic() < next_recovery:
+                await asyncio.sleep(30)
+                continue
             async with AsyncSessionLocal.begin() as db:
-                await db.execute(
+                result = await db.execute(
                     insert(DispatchJob)
                     .from_select(
                         ["order_id", "due"],
                         select(Order.id, func.now()).where(
-                            Order.status == "READY", Order.rider_id.is_(None)
+                            Order.status == "READY",
+                            Order.payment_status == "PAID",
+                            Order.rider_id.is_(None),
                         ),
                     )
                     .on_conflict_do_nothing()
                 )
+            if result.rowcount:
+                wake_workers()
+            next_recovery = time.monotonic() + 300
         except Exception:
             logging.exception("Dispatch recovery failed")
         await asyncio.sleep(10)
