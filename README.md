@@ -82,7 +82,7 @@ After secret rotation issue fresh tokens. In the trusted deployment environment 
 | Batching, surge and rate limits | Implemented | Run the contract suite and smoke check. Judge bonus allocation is unknown. |
 | AI tools | Configurable | Set GEMINI_MODEL=gemini-3.5-flash-lite and a private API key. Run the live smoke check and inspect tool_used for both questions. |
 | Delay report | Added in this revision | GET /api/support/delays?limit=100&offset=0 requires admin. Returns orders with order_id, status, expired_offers and delay_reason, including NONE. Maximum page size is 500. |
-| Availability | Pending activation | After merging to the default branch, enable Actions and verify the first Tomato evaluation health run. The workflow checks every ten minutes on a best-effort basis and stops HTTP calls after January 31, 2027 IST. Remove the schedule after evaluation. |
+| Availability | Monitoring configured | GitHub Actions checks application health and database readiness. Free hosting may experience cold starts. The workflow checks every two hours on a best-effort basis and stops HTTP calls after January 31, 2027 IST. Remove the schedule after evaluation. |
 
 The health endpoint only checks application responsiveness. Use GET /readyz to check PostgreSQL and Redis. The live smoke test creates two synthetic orders and checks ACCEPTED retries, batching, SSE location delivery, reconnect snapshots and Gemini tool usage. Verify database expiry, Redis quota and service hours separately. Check the deployed commit in /health before testing. The supplied brief requires real tool calls and does not list individual function identifiers. The two existing function names are preserved.
 

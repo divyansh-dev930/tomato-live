@@ -1,16 +1,46 @@
 name: Tomato evaluation health
 on:
   schedule:
-    - cron: '4,14,24,34,44,54 * * 12,1 *'
+    - cron: '17 */2 * 12,1 *'
   workflow_dispatch:
+
 permissions: {}
+
+concurrency:
+  group: tomato-evaluation-health
+  cancel-in-progress: false
+
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 6
+
     steps:
-      - name: Check the public service through January 31 IST
+      - name: Check service and database readiness
+        shell: bash
         run: |
           set -euo pipefail
-          [ "$(date -u +%s)" -lt "$(date -u -d '2027-01-31 18:30 UTC' +%s)" ] || exit 0
-          curl --fail --silent --show-error --max-time 75 --retry 1 https://tomato-live-bk91.onrender.com/health | jq -e '.status=="ok" and .service=="tomato-live"'
+
+          deadline=$(date -u -d '2027-01-31 18:30 UTC' +%s)
+
+          if [ "$(date -u +%s)" -ge "$deadline" ]; then
+            echo "Evaluation period finished."
+            exit 0
+          fi
+
+          base="https://tomato-live-bk91.onrender.com"
+
+          for attempt in 1 2 3; do
+            echo "Health check attempt $attempt"
+
+            if curl -fsS --max-time 75 "$base/health" | jq -e '.status == "ok" and .service == "tomato-live"' &&
+               curl -fsS --max-time 20 "$base/readyz" | jq -e '.status == "ready"'; then
+              echo "Backend, PostgreSQL and Redis are ready."
+              exit 0
+            fi
+
+            sleep 10
+          done
+
+          echo "Service readiness verification failed."
+          exit 1
