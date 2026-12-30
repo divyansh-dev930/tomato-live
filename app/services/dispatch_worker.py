@@ -75,6 +75,7 @@ async def process(db):
     ]
     job.due = now + timedelta(seconds=2)
     if not nearby:
+        job.due = now + timedelta(seconds=15)
         return True
     ids = [r for r, _ in nearby]
     reserved = (
@@ -177,7 +178,7 @@ async def dispatch_worker_loop():
                     pass
         except Exception:
             logging.exception("Dispatch rolled back")
-            await asyncio.sleep(1)
+            await asyncio.sleep(10)
 
 
 async def maintain():
