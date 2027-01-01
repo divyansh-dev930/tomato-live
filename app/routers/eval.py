@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 from app.auth import create_token
 from app.common import Point
 from app.config import settings
+from app.services.dispatch_worker import rider_online
 from app.database import get_db, redis_client
 from app.errors import AppError
 from app.models import Actor
@@ -51,6 +52,8 @@ async def create_eval_actors(req: EvalActorsRequest, db=Depends(get_db)):
         )
         pipe.expire("rider:meta:" + r.id, 60)
     await pipe.execute()
+    if groups["riders"]:
+        rider_online()
     return {
         k: [
             dict(

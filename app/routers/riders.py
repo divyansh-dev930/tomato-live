@@ -7,6 +7,7 @@ from sqlalchemy import select, update
 
 from app.auth import require_roles
 from app.common import Point, compatible, eta, publish
+from app.services.dispatch_worker import rider_online
 from app.database import get_db, redis_client
 from app.errors import AppError
 from app.models import Actor, DispatchJob, DispatchOffer, Order, utcnow
@@ -57,6 +58,7 @@ async def update_rider_location(
     )
     if not written:
         return dict(status="ok", rider_id=rider_id, **data)
+    rider_online()
     orders = [] if activity == "idle" else (await db.scalars(active(rider_id))).all()
     if not orders and activity is None:
         # An assignment committed during the SQL read takes precedence.

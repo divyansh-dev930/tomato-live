@@ -75,6 +75,10 @@ async def process(db):
     ]
     job.due = now + timedelta(seconds=2)
     if not nearby:
+        # A local GEO miss need not mean all riders are offline.
+        if not await redis_client.zcount("riders:heartbeat", time.time() - 60, "+inf"):
+            # Leave this job immediately eligible for the next rider.
+            return NO_RIDERS
         job.due = now + timedelta(seconds=15)
         return True
     ids = [r for r, _ in nearby]
@@ -152,7 +156,23 @@ async def process(db):
     return True
 
 
+NO_RIDERS = object()
 _signal = asyncio.Event()
+_offline_until = 0.0
+
+
+def rider_online():
+    global _offline_until
+    if _offline_until:
+        _offline_until = 0.0
+        wake_workers()
+
+
+async def wait_for_work(signal, seconds):
+    try:
+        await asyncio.wait_for(signal.wait(), timeout=seconds)
+    except asyncio.TimeoutError:
+        pass
 
 
 def wake_workers():
@@ -162,27 +182,38 @@ def wake_workers():
 
 
 async def dispatch_worker_loop():
+    global _offline_until
     while True:
         try:
             # Capture before checking the queue to avoid losing a concurrent commit.
             signal = _signal
+            remaining = _offline_until - time.monotonic()
+            if remaining > 0:
+                await wait_for_work(signal, remaining)
+                continue
             async with AsyncSessionLocal.begin() as db:
                 worked = await process(db)
                 if not worked:
                     due = await db.scalar(select(func.min(DispatchJob.due)))
-            if not worked:
-                delay = max(0.2, (due - utcnow()).total_seconds()) if due else 300
-                try:
-                    await asyncio.wait_for(signal.wait(), min(delay, 300))
-                except asyncio.TimeoutError:
-                    pass
+            if worked is NO_RIDERS:
+                # Recheck after commit to avoid losing a ping during the transaction.
+                if signal is _signal:
+                    _offline_until = time.monotonic() + 300
+                    if await redis_client.zcount("riders:heartbeat", time.time() - 60, "+inf"):
+                        rider_online()
+            elif not worked:
+                if due:
+                    await wait_for_work(signal, max(0.5, min(300, (due - utcnow()).total_seconds())))
+                else:
+                    # Maintenance provides a single periodic recovery check.
+                    await signal.wait()
         except Exception:
+            rider_online()
             logging.exception("Dispatch rolled back")
             await asyncio.sleep(10)
 
 
 async def maintain():
-    next_recovery = 0
     while True:
         try:
             # Compare and remove atomically so a concurrent fresh ping survives.
@@ -197,9 +228,6 @@ async def maintain():
                 "riders:geo",
                 time.time() - 60,
             )
-            if time.monotonic() < next_recovery:
-                await asyncio.sleep(30)
-                continue
             async with AsyncSessionLocal.begin() as db:
                 result = await db.execute(
                     insert(DispatchJob)
@@ -213,9 +241,11 @@ async def maintain():
                     )
                     .on_conflict_do_nothing()
                 )
-            if result.rowcount:
+                queued = result.rowcount or await db.scalar(select(DispatchJob.order_id).limit(1))
+            if queued:
                 wake_workers()
-            next_recovery = time.monotonic() + 300
+            await asyncio.sleep(300)
+            continue
         except Exception:
             logging.exception("Dispatch recovery failed")
         await asyncio.sleep(10)
